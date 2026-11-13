@@ -91,7 +91,7 @@ export const register: Register = on => {
       name: 'agent-pane',
       description: 'Show the agents pane (running agents, context, 5h / 1w usage)',
     })
-    void $.ui.open({ id: PANE, title: TITLE })
+    void $.ui.open({ id: PANE, title: TITLE, columns: 46 })
 
     try {
       const u = await $.session.usage()
@@ -115,7 +115,7 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'agent-pane' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE, focus: true })
+    await $.ui.open({ id: PANE, title: TITLE, focus: true, columns: 46 })
     return { text: 'Agents pane opened.' }
   })
 
