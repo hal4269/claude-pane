@@ -3,9 +3,13 @@
 A Claude Code mod (plugin name `agent-pane`) that docks a pane on the right side of the session.
 
 **Header card**
-- Who you are signed in as: name, email, organization, plan (e.g. `Max 20x`) and the session's model.
+- Who you are signed in as: email, plan (e.g. `Max 20x`) and the session's model.
 - Your 5-hour and 1-week rate-limit windows as bars, with a sparkline of how they moved this session and time until reset.
 - The main session's context fill and cost.
+
+**Activity card**
+- Per-minute sparklines of tokens and tool calls over the last ~40-60 minutes, across the main session and all agents.
+- Tokens per minute (last 15 min), the peak minute, and an estimated cost per hour at the current pace.
 
 **Agents**: one card per subagent / teammate
 - Status, type, model, running time and an **estimated cost** (priced per request by the model that answered).

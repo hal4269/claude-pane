@@ -52,6 +52,9 @@ export type AccountInfo = {
   model?: string
 }
 
+/** One minute of activity across the main session and every agent. */
+export type ActivityBucket = { at: number; tokens: number; tools: number; requests: number; cost: number }
+
 export type AgentFilter = 'active' | 'all' | 'done'
 
 declare module 'claude-code' {
@@ -64,6 +67,7 @@ declare module 'claude-code' {
       expanded: Shaped<string | null>
       stopped: Shaped<Record<string, number>>
       account: Shaped<AccountInfo | null>
+      timeline: Shaped<ActivityBucket[]>
       tick: number
     }
   }

@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import type { AgentInfo } from 'claude-code'
 
-import { costOf, describeCall, planName, sparkline } from '../hooks/register'
+import { costOf, describeCall, minutes, planName, sparkline } from '../hooks/register'
 
 const PANE = {
   plugin: 'agent-pane',
@@ -77,10 +77,10 @@ test('header shows the signed-in account, usage and history', async ($, on) => {
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await ui.find({ type: 'Text', text: /Test User/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Max 20x/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /test@example\.com/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /Example Org · opus-5-5/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^opus-5-5$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Example Org|Test User/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /42%/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /↻ 2h00/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /[▁▂▃▄▅▆▇█]{2}/ })).toBeTruthy()
@@ -96,6 +96,9 @@ test('an agent shows what it is doing; filter, expand and stop work', async ($, 
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Grep "TODO"/ })).toBeTruthy()
+  // The tool call landed in this minute's activity bucket.
+  expect(await ui.find({ type: 'Text', text: /^Activity$/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /█$/ })).toBeTruthy()
   // Active filter hides the finished agent.
   expect(await ui.find({ type: 'Text', text: /Write the docs/ })).toBeUndefined()
 
@@ -123,6 +126,8 @@ test('helpers: cost, plan, call summary, sparkline', () => {
   expect(describeCall('Bash', { command: 'ls -la', description: 'List files' })).toBe('List files')
   expect(describeCall('Read', { file_path: 'C:\\a\\b\\c.ts' })).toBe('c.ts')
   expect(sparkline([0, 50, 100], 3, 100)).toBe('▁▅█')
+  const filled = minutes([{ at: 120_000, tokens: 5, tools: 1, requests: 1, cost: 0 }], 185_000, 3)
+  expect(filled.map(b => b.tokens).join(',')).toBe('0,5,0')
 })
 
 test('an empty session draws placeholders', async ($, on) => {

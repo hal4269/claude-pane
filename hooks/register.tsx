@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { AccountInfo, Activity, AgentFilter, AgentStat, RateWindow, UsageSample } from '../types'
+import type { AccountInfo, Activity, ActivityBucket, AgentFilter, AgentStat, RateWindow, UsageSample } from '../types'
 
 const PANE = 'agent-pane'
 const TITLE = 'Agents'
@@ -20,7 +20,41 @@ const filter = atom({ plugin: 'agent-pane', key: 'filter' } as const, 'active', 
 const expanded = atom({ plugin: 'agent-pane', key: 'expanded' } as const, null, { shape: 'expanded-1' })
 const stopped = atom({ plugin: 'agent-pane', key: 'stopped' } as const, {}, { shape: 'stopped-1' })
 const account = atom({ plugin: 'agent-pane', key: 'account' } as const, null, { shape: 'account-1' })
+const timeline = atom({ plugin: 'agent-pane', key: 'timeline' } as const, [], { shape: 'timeline-1' })
 const tick = atom({ plugin: 'agent-pane', key: 'tick' } as const, 0)
+
+const MINUTE = 60_000
+const TIMELINE_MAX = 60
+
+/** Adds to the current minute's bucket of the activity timeline. */
+const bump = async ($: EngineInterface, add: Partial<Omit<ActivityBucket, 'at'>>) => {
+  try {
+    const now = await $.clock.now()
+    const at = Math.floor(now / MINUTE) * MINUTE
+    await update($, timeline, list => {
+      const last = list.at(-1)
+      const cur: ActivityBucket = last && last.at === at ? { ...last } : { at, tokens: 0, tools: 0, requests: 0, cost: 0 }
+      cur.tokens += add.tokens ?? 0
+      cur.tools += add.tools ?? 0
+      cur.requests += add.requests ?? 0
+      cur.cost += add.cost ?? 0
+      const rest = last && last.at === at ? list.slice(0, -1) : list
+      return [...rest, cur].filter(b => b.at > at - TIMELINE_MAX * MINUTE)
+    })
+  } catch {
+    // bookkeeping only
+  }
+}
+
+/** The last `n` minutes up to `now`, quiet minutes as zero. */
+export const minutes = (list: readonly ActivityBucket[], now: number, n: number): ActivityBucket[] => {
+  const end = Math.floor(now / MINUTE) * MINUTE
+  const by = new Map(list.map(b => [b.at, b]))
+  return Array.from({ length: n }, (_, i) => {
+    const at = end - (n - 1 - i) * MINUTE
+    return by.get(at) ?? { at, tokens: 0, tools: 0, requests: 0, cost: 0 }
+  })
+}
 
 const PLAN_NAMES: Record<string, string> = {
   claude_pro: 'Pro',
@@ -311,6 +345,14 @@ export const register: Register = on => {
   on('turn.step', async function* ($, e, next) {
     const res = yield* next(e)
     const id = e.agentId
+    if (res.usage) {
+      const u = res.usage
+      await bump($, {
+        tokens: u.input_tokens + u.output_tokens + u.cache_creation_input_tokens,
+        requests: 1,
+        cost: costOf(u.model ?? e.model, u),
+      })
+    }
     if (id === undefined) return res
     try {
       const u = res.usage
@@ -340,6 +382,7 @@ export const register: Register = on => {
   // Tool calls made inside a subagent: what it is doing, and the stop gate.
   on('tool.call', async ($, e, next) => {
     const id = e.agentId
+    await bump($, { tools: 1 })
     if (id === undefined) return next(e)
 
     const halted = await read($, stopped).catch(() => ({}) as Record<string, number>)
@@ -399,7 +442,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     await read($, tick)
-    const [stats, snap, hist, mode, open, halted, who] = await Promise.all([
+    const [stats, snap, hist, mode, open, halted, who, tl] = await Promise.all([
       read($, agents),
       read($, usage),
       read($, history),
@@ -407,6 +450,7 @@ export const register: Register = on => {
       read($, expanded),
       read($, stopped),
       read($, account),
+      read($, timeline),
     ])
     let list: AgentInfo[] = []
     try {
@@ -448,7 +492,7 @@ export const register: Register = on => {
           <Box flexDirection="column" marginBottom={1}>
             <Box justifyContent="space-between">
               <Text bold wrap="truncate-end">
-                {clip(who.name ?? who.email ?? who.kind ?? 'Signed in', inner - 12)}
+                {clip(who.email ?? who.kind ?? 'Signed in', inner - 12)}
               </Text>
               {who.plan && (
                 <Text bold color="claude">
@@ -456,16 +500,7 @@ export const register: Register = on => {
                 </Text>
               )}
             </Box>
-            {who.name && who.email && (
-              <Text dimColor wrap="truncate-end">
-                {clip(who.email, inner)}
-              </Text>
-            )}
-            {(who.organization || who.model) && (
-              <Text dimColor wrap="truncate-end">
-                {clip([who.organization, shortModel(who.model)].filter(Boolean).join(' · '), inner)}
-              </Text>
-            )}
+            {who.model && <Text dimColor>{shortModel(who.model)}</Text>}
           </Box>
         )}
         <Box justifyContent="space-between">
@@ -507,6 +542,45 @@ export const register: Register = on => {
             {'    '}
             {fmtTokens(snap.contextTokens)} / {fmtTokens(snap.contextWindow)} tokens
           </Text>
+        )}
+      </Box>
+    )
+
+    const span = Math.min(TIMELINE_MAX, Math.max(10, inner - 6))
+    const mins = minutes(tl, now, span)
+    const tokSeries = mins.map(b => b.tokens)
+    const toolSeries = mins.map(b => b.tools)
+    const last15 = mins.slice(-15)
+    const tokPerMin = last15.reduce((s, b) => s + b.tokens, 0) / last15.length
+    const costPerHour = (last15.reduce((s, b) => s + b.cost, 0) / last15.length) * 60
+    const peakTok = Math.max(0, ...tokSeries)
+    const activityCard = (
+      <Box flexDirection="column" borderStyle="round" borderColor="claude" borderDimColor paddingX={1} marginBottom={1}>
+        <Box justifyContent="space-between">
+          <Text bold color="claude">
+            Activity
+          </Text>
+          <Text dimColor>last {span}m</Text>
+        </Box>
+        {tl.length === 0 ? (
+          <Text dimColor>No activity yet.</Text>
+        ) : (
+          <Box flexDirection="column">
+            <Text>
+              <Text dimColor>tok </Text>
+              <Text color="claude">{sparkline(tokSeries, span)}</Text>
+            </Text>
+            <Text>
+              <Text dimColor>tool </Text>
+              <Text color="suggestion">{sparkline(toolSeries, span)}</Text>
+            </Text>
+            <Text dimColor wrap="truncate-end">
+              {clip(
+                `${fmtTokens(Math.round(tokPerMin))}/min · peak ${fmtTokens(peakTok)} · ~${fmtUsd(costPerHour)}/h`,
+                inner,
+              )}
+            </Text>
+          </Box>
         )}
       </Box>
     )
@@ -633,6 +707,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {usageCard}
+        {activityCard}
         {filterBar}
         {shown.length === 0 && (
           <Text dimColor>
