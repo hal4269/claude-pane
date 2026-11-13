@@ -1,0 +1,12 @@
+{
+  "name": "claude-pane",
+  "description": "hal4269's Claude Code mods: agent-pane",
+  "owner": { "name": "hal4269" },
+  "plugins": [
+    {
+      "name": "agent-pane",
+      "source": "./",
+      "description": "A right-hand pane showing running agents (tokens, context, tools) with 5h / 1w usage on top"
+    }
+  ]
+}
