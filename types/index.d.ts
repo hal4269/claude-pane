@@ -55,6 +55,17 @@ export type AccountInfo = {
 /** One minute of activity across the main session and every agent. */
 export type ActivityBucket = { at: number; tokens: number; tools: number; requests: number; cost: number }
 
+/** One reading of the machine's CPU and memory. */
+export type SystemSample = {
+  at: number
+  /** Whole-machine CPU busy, 0-100. */
+  cpu: number
+  /** Per-core CPU busy, 0-100, when the platform reports it. */
+  cores?: number[]
+  memUsed: number
+  memTotal: number
+}
+
 export type AgentFilter = 'active' | 'all' | 'done'
 
 declare module 'claude-code' {
@@ -68,6 +79,7 @@ declare module 'claude-code' {
       stopped: Shaped<Record<string, number>>
       account: Shaped<AccountInfo | null>
       timeline: Shaped<ActivityBucket[]>
+      system: Shaped<SystemSample[]>
       tick: number
     }
   }

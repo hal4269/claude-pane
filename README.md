@@ -7,6 +7,10 @@ A Claude Code mod (plugin name `agent-pane`) that docks a pane on the right side
 - Your 5-hour and 1-week rate-limit windows as bars, with a sparkline of how they moved this session and time until reset.
 - The main session's context fill and cost.
 
+**System card**
+- CPU and memory as bars with sparklines (btop style), plus a per-core row.
+- Polled every 30 s in the background: PowerShell CIM on Windows, `/proc` on Linux/WSL, `top` on macOS.
+
 **Activity card**
 - Per-minute sparklines of tokens and tool calls over the last ~40-60 minutes, across the main session and all agents.
 - Tokens per minute (last 15 min), the peak minute, and an estimated cost per hour at the current pace.

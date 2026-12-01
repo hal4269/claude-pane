@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import type { AgentInfo } from 'claude-code'
 
-import { costOf, describeCall, minutes, planName, sparkline } from '../hooks/register'
+import { costOf, describeCall, fmtBytes, minutes, parseLinux, parseMac, parseWindows, planName, sparkline } from '../hooks/register'
 
 const PANE = {
   plugin: 'agent-pane',
@@ -28,6 +28,16 @@ const LOGIN = JSON.stringify({
   },
 })
 
+const WIN_OUT = JSON.stringify({
+  t: 16 * 1024 * 1024,
+  f: 4 * 1024 * 1024,
+  p: [
+    { Name: '1', PercentProcessorTime: 90 },
+    { Name: '0', PercentProcessorTime: 10 },
+    { Name: '_Total', PercentProcessorTime: 50 },
+  ],
+})
+
 const AGENTS: AgentInfo[] = [
   { id: 'a1', description: 'Search the repo', type: 'Explore', status: 'running' },
   { id: 'a2', description: 'Write the docs', type: 'general-purpose', status: 'completed' },
@@ -50,6 +60,8 @@ const engine = (on: Parameters<TestBody>[1], calls: string[] = [], agents: Agent
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('agent.list', () => ({ value: agents }))
+  on('session.info', () => ({ value: { platform: 'windows', isHosted: false, transcriptPath: '' } }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: WIN_OUT, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('tool.call', (_, e) => {
     calls.push((e as { tool: string }).tool)
     return { result: {} }
@@ -84,6 +96,10 @@ test('header shows the signed-in account, usage and history', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: /42%/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /↻ 2h00/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /[▁▂▃▄▅▆▇█]{2}/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^System$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /2 cores/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /75%/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /12G \/ 16G/ })).toBeTruthy()
     await ui.unmount()
   }
 })
@@ -128,6 +144,26 @@ test('helpers: cost, plan, call summary, sparkline', () => {
   expect(sparkline([0, 50, 100], 3, 100)).toBe('▁▅█')
   const filled = minutes([{ at: 120_000, tokens: 5, tools: 1, requests: 1, cost: 0 }], 185_000, 3)
   expect(filled.map(b => b.tokens).join(',')).toBe('0,5,0')
+})
+
+test('system parsers: windows, linux, macos', () => {
+  const w = parseWindows(WIN_OUT)!
+  expect(w.cpu).toBe(50)
+  expect(w.cores!.join(',')).toBe('10,90')
+  expect(Math.round((w.memUsed / w.memTotal) * 100)).toBe(75)
+
+  const mem = 'MemTotal:       8000000 kB\nMemAvailable:   2000000 kB\n'
+  const a = parseLinux('cpu  100 0 100 800 0 0 0 0\ncpu0 100 0 100 800 0 0 0 0\n' + mem, undefined)
+  const b = parseLinux('cpu  200 0 200 1400 0 0 0 0\ncpu0 200 0 200 1400 0 0 0 0\n' + mem, a.jiffies)
+  expect(Math.round(b.reading!.cpu)).toBe(25)
+  expect(b.reading!.cores!.map(Math.round).join(',')).toBe('25')
+  expect(b.reading!.memUsed).toBe(6000000 * 1024)
+
+  const top =
+    'CPU usage: 1% user, 1% sys, 98% idle\nPhysMem: 9G used\nCPU usage: 10.0% user, 20.0% sys, 70.0% idle\nPhysMem: 12G used (2G wired), 4G unused.'
+  const m = parseMac(top, '17179869184\n')!
+  expect(m.cpu).toBe(30)
+  expect(fmtBytes(m.memUsed)).toBe('12G')
 })
 
 test('an empty session draws placeholders', async ($, on) => {
