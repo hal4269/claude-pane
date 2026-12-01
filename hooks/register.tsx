@@ -1,7 +1,16 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { AccountInfo, Activity, ActivityBucket, AgentFilter, AgentStat, RateWindow, UsageSample } from '../types'
+import type {
+  AccountInfo,
+  Activity,
+  ActivityBucket,
+  AgentFilter,
+  AgentStat,
+  RateWindow,
+  SystemSample,
+  UsageSample,
+} from '../types'
 
 const PANE = 'agent-pane'
 const TITLE = 'Agents'
@@ -21,6 +30,7 @@ const expanded = atom({ plugin: 'agent-pane', key: 'expanded' } as const, null, 
 const stopped = atom({ plugin: 'agent-pane', key: 'stopped' } as const, {}, { shape: 'stopped-1' })
 const account = atom({ plugin: 'agent-pane', key: 'account' } as const, null, { shape: 'account-1' })
 const timeline = atom({ plugin: 'agent-pane', key: 'timeline' } as const, [], { shape: 'timeline-1' })
+const system = atom({ plugin: 'agent-pane', key: 'system' } as const, [], { shape: 'system-1' })
 const tick = atom({ plugin: 'agent-pane', key: 'tick' } as const, 0)
 
 const MINUTE = 60_000
@@ -54,6 +64,122 @@ export const minutes = (list: readonly ActivityBucket[], now: number, n: number)
     const at = end - (n - 1 - i) * MINUTE
     return by.get(at) ?? { at, tokens: 0, tools: 0, requests: 0, cost: 0 }
   })
+}
+
+// ---------- system (CPU / memory), polled every SYSTEM_MS ----------
+
+const SYSTEM_MS = 30_000
+const SYSTEM_MAX = 40
+
+const WIN_QUERY =
+  '$p=Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | Select-Object Name,PercentProcessorTime;' +
+  '$o=Get-CimInstance Win32_OperatingSystem;' +
+  '@{p=$p;t=$o.TotalVisibleMemorySize;f=$o.FreePhysicalMemory} | ConvertTo-Json -Compress'
+
+type Reading = Omit<SystemSample, 'at'>
+
+/** Windows: per-core busy from the perf counters, memory in KiB. */
+export const parseWindows = (stdout: string): Reading | null => {
+  const j = JSON.parse(stdout) as { p?: { Name: string; PercentProcessorTime: number }[]; t?: number; f?: number }
+  if (!j.p || !j.t) return null
+  const total = j.p.find(c => c.Name === '_Total')
+  const cores = j.p
+    .filter(c => /^\d+$/.test(c.Name))
+    .sort((a, b) => Number(a.Name) - Number(b.Name))
+    .map(c => c.PercentProcessorTime)
+  const cpu = total?.PercentProcessorTime ?? (cores.length ? cores.reduce((s, v) => s + v, 0) / cores.length : 0)
+  return { cpu, cores, memTotal: j.t * 1024, memUsed: (j.t - (j.f ?? 0)) * 1024 }
+}
+
+/** Jiffies per CPU line of /proc/stat: [busy, total]. */
+type Jiffies = Record<string, [number, number]>
+
+export const procJiffies = (stat: string): Jiffies => {
+  const out: Jiffies = {}
+  for (const line of stat.split('\n')) {
+    const m = line.match(/^(cpu\d*)\s+(.*)$/)
+    if (!m) continue
+    const v = m[2]!.trim().split(/\s+/).map(Number)
+    const idle = (v[3] ?? 0) + (v[4] ?? 0)
+    const total = v.slice(0, 8).reduce((s, x) => s + (x || 0), 0)
+    out[m[1]!] = [total - idle, total]
+  }
+  return out
+}
+
+/** Linux: busy share between two /proc/stat readings, memory from /proc/meminfo. */
+export const parseLinux = (text: string, prev: Jiffies | undefined): { reading: Reading | null; jiffies: Jiffies } => {
+  const jiffies = procJiffies(text)
+  const kb = (k: string) => Number(text.match(new RegExp(`^${k}:\\s+(\\d+)`, 'm'))?.[1] ?? NaN) * 1024
+  const memTotal = kb('MemTotal')
+  const memUsed = memTotal - kb('MemAvailable')
+  // With no earlier reading the first share is the average since boot.
+  if (!jiffies.cpu || !Number.isFinite(memTotal)) return { reading: null, jiffies }
+  const pct = (k: string) => {
+    const [b, t] = jiffies[k]!
+    const [pb, pt] = prev?.[k] ?? [0, 0]
+    return t > pt ? Math.min(100, Math.max(0, ((b - pb) / (t - pt)) * 100)) : 0
+  }
+  const cores = Object.keys(jiffies)
+    .filter(k => k !== 'cpu')
+    .sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)))
+    .map(pct)
+  return { reading: { cpu: pct('cpu'), cores, memTotal, memUsed }, jiffies }
+}
+
+const UNITS: Record<string, number> = { B: 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4 }
+
+/** macOS: the second `top -l 2` sample (the first is since boot) and hw.memsize. */
+export const parseMac = (top: string, memsize: string): Reading | null => {
+  const idle = [...top.matchAll(/CPU usage:.*?([\d.]+)% idle/g)].at(-1)?.[1]
+  const used = [...top.matchAll(/PhysMem:\s+([\d.]+)([BKMGT]) used/g)].at(-1)
+  const memTotal = Number(memsize.trim())
+  if (idle === undefined || !used || !memTotal) return null
+  return { cpu: 100 - Number(idle), memTotal, memUsed: Number(used[1]) * (UNITS[used[2]!] ?? 1) }
+}
+
+let jiffies: Jiffies | undefined
+let sampling = false
+
+const sampleSystem = async ($: EngineInterface) => {
+  if (sampling) return
+  sampling = true
+  try {
+    const { platform, isHosted } = await $.session.info()
+    if (isHosted) return
+    let reading: Reading | null = null
+    if (platform === 'windows') {
+      const r = await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', WIN_QUERY], {
+        timeoutMs: 20_000,
+      })
+      if (r.exitCode === 0) reading = parseWindows(r.stdout)
+    } else if (platform === 'linux' || platform === 'wsl') {
+      const r = await $.process.run(['cat', '/proc/stat', '/proc/meminfo'], { timeoutMs: 5_000 })
+      if (r.exitCode === 0) {
+        const parsed = parseLinux(r.stdout, jiffies)
+        jiffies = parsed.jiffies
+        reading = parsed.reading
+      }
+    } else if (platform === 'macos') {
+      const [top, mem] = await Promise.all([
+        $.process.run(['top', '-l', '2', '-n', '0', '-s', '1'], { timeoutMs: 10_000 }),
+        $.process.run(['sysctl', '-n', 'hw.memsize'], { timeoutMs: 5_000 }),
+      ])
+      if (top.exitCode === 0 && mem.exitCode === 0) reading = parseMac(top.stdout, mem.stdout)
+    }
+    if (!reading) return
+    const at = await $.clock.now()
+    await update($, system, list => [...list, { at, ...reading }].slice(-SYSTEM_MAX))
+  } catch {
+    // no reading this round
+  } finally {
+    sampling = false
+  }
+}
+
+export const fmtBytes = (n: number): string => {
+  const g = n / 1024 ** 3
+  return g >= 10 ? `${g.toFixed(0)}G` : g >= 1 ? `${g.toFixed(1)}G` : `${(n / 1024 ** 2).toFixed(0)}M`
 }
 
 const PLAN_NAMES: Record<string, string> = {
@@ -324,6 +450,10 @@ export const register: Register = on => {
       void update($, tick, n => n + 1)
     })
 
+    // CPU and memory: infrequent, in the background (a Windows poll takes ~2s).
+    void sampleSystem($)
+    $.clock.every(SYSTEM_MS, () => void sampleSystem($))
+
     return next(e)
   })
 
@@ -442,7 +572,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     await read($, tick)
-    const [stats, snap, hist, mode, open, halted, who, tl] = await Promise.all([
+    const [stats, snap, hist, mode, open, halted, who, tl, sys] = await Promise.all([
       read($, agents),
       read($, usage),
       read($, history),
@@ -451,6 +581,7 @@ export const register: Register = on => {
       read($, stopped),
       read($, account),
       read($, timeline),
+      read($, system),
     ])
     let list: AgentInfo[] = []
     try {
@@ -542,6 +673,62 @@ export const register: Register = on => {
             {'    '}
             {fmtTokens(snap.contextTokens)} / {fmtTokens(snap.contextWindow)} tokens
           </Text>
+        )}
+      </Box>
+    )
+
+    const last = sys.at(-1)
+    const memPct = last ? (last.memUsed / last.memTotal) * 100 : 0
+    const sysSpan = Math.max(4, barW)
+    const cores = (last?.cores ?? []).slice(0, inner - 4)
+    const systemCard = (
+      <Box flexDirection="column" borderStyle="round" borderColor="claude" borderDimColor paddingX={1} marginBottom={1}>
+        <Box justifyContent="space-between">
+          <Text bold color="claude">
+            System
+          </Text>
+          <Text dimColor>
+            {last
+              ? `${last.cores?.length ? `${last.cores.length} cores · ` : ''}${fmtDuration(now - last.at)} ago`
+              : ''}
+          </Text>
+        </Box>
+        {!last ? (
+          <Text dimColor>Reading CPU and memory…</Text>
+        ) : (
+          <Box flexDirection="column">
+            <Text>
+              <Text bold>cpu</Text> <Text color={levelColor(last.cpu)}>{bar(last.cpu, barW)}</Text>{' '}
+              <Text bold color={levelColor(last.cpu)}>
+                {`${last.cpu.toFixed(0)}%`.padStart(4)}
+              </Text>
+            </Text>
+            {sys.length > 1 && (
+              <Text dimColor>
+                {'    '}
+                {sparkline(sys.map(x => x.cpu), sysSpan, 100)}
+              </Text>
+            )}
+            {cores.length > 0 && (
+              <Text>
+                {'    '}
+                {cores.map(c => (
+                  <Text color={levelColor(c)}>{sparkline([c], 1, 100)}</Text>
+                ))}
+              </Text>
+            )}
+            <Text>
+              <Text bold>mem</Text> <Text color={levelColor(memPct)}>{bar(memPct, barW)}</Text>{' '}
+              <Text bold color={levelColor(memPct)}>
+                {`${memPct.toFixed(0)}%`.padStart(4)}
+              </Text>
+            </Text>
+            <Text dimColor wrap="truncate-end">
+              {'    '}
+              {sys.length > 1 ? `${sparkline(sys.map(x => (x.memUsed / x.memTotal) * 100), Math.max(4, barW - 14), 100)}  ` : ''}
+              {fmtBytes(last.memUsed)} / {fmtBytes(last.memTotal)}
+            </Text>
+          </Box>
         )}
       </Box>
     )
@@ -707,6 +894,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {usageCard}
+        {systemCard}
         {activityCard}
         {filterBar}
         {shown.length === 0 && (

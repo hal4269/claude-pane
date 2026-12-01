@@ -1,6 +1,6 @@
 {
   "name": "agent-pane",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A right-hand pane showing running agents (tokens, context, tools) with 5h / 1w usage on top",
   "author": { "name": "hal4269" },
   "license": "MIT",
